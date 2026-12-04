@@ -83,6 +83,46 @@ html, body, #root {
   letter-spacing: 0.5px;
 }
 
+.header-controls {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.mode-pill {
+  font-family: var(--mono);
+  font-size: 10px;
+  letter-spacing: 0.8px;
+  text-transform: uppercase;
+  padding: 3px 9px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.mode-pill.active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+
+.interrupt-btn {
+  font-family: var(--mono);
+  font-size: 10px;
+  letter-spacing: 1px;
+  text-transform: uppercase;
+  padding: 4px 10px;
+  border: 1px solid var(--live-pulse);
+  background: var(--surface);
+  color: var(--live-pulse);
+  cursor: pointer;
+}
+
+.interrupt-btn:hover {
+  background: var(--live-bg);
+}
+
 /* ── main grid ── */
 .main-grid {
   display: grid;
@@ -416,6 +456,10 @@ html, body, #root {
 
 .transcript-role.ai {
   color: var(--text-secondary);
+}
+
+.transcript-role.tool {
+  color: var(--success);
 }
 
 .transcript-text {

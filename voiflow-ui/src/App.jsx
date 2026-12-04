@@ -42,6 +42,23 @@ const DIAL_KEYS = [
 
 const WS_URL = import.meta.env.VITE_WS_URL || 'ws://localhost:8000/ws/call'
 
+function formatToolSummary(msg) {
+  const r = msg.result || {}
+  if (msg.name === 'get_account_balance' && r.balance_inr !== undefined) {
+    return `${msg.name} → Rs ${Number(r.balance_inr).toFixed(2)}, ${r.data_remaining_gb} GB left`
+  }
+  if (msg.name === 'get_plan_details' && r.plan_name) {
+    return `${msg.name} → ${r.plan_name} (valid ${r.validity_date})`
+  }
+  if (msg.name === 'apply_recharge' && r.ok) {
+    return `${msg.name} → ${r.plan_name} applied (bal Rs ${Number(r.new_balance_inr).toFixed(2)})`
+  }
+  if (msg.name === 'create_support_ticket' && r.ok) {
+    return `${msg.name} → ticket ${r.ticket_id} (${r.category})`
+  }
+  return `${msg.name} → ${JSON.stringify(r)}`
+}
+
 export default function App() {
   const [callState, setCallState] = useState(STATES.IDLE)
   const [elapsed, setElapsed] = useState(0)
@@ -49,6 +66,7 @@ export default function App() {
   const [isMuted, setIsMuted] = useState(false)
   const [isOnHold, setIsOnHold] = useState(false)
   const [showKeypad, setShowKeypad] = useState(true)
+  const [bargeIn, setBargeIn] = useState(false)
   const [ivrLevel, setIvrLevel] = useState(0)
   const [ivrLabel, setIvrLabel] = useState('main menu')
   const [stats, setStats] = useState({ latency: '--', tokens: 0, stt: '--' })
@@ -73,6 +91,7 @@ export default function App() {
   const callStateRef = useRef(STATES.IDLE)
   const isMutedRef = useRef(false)
   const isOnHoldRef = useRef(false)
+  const bargeInRef = useRef(false)
 
   const updateCallState = useCallback((next) => {
     callStateRef.current = next
@@ -125,7 +144,7 @@ export default function App() {
       setWaveform(Array(32).fill(4))
       return
     }
-    if (isMutedRef.current || isOnHoldRef.current || isPlayingRef.current) {
+    if (isMutedRef.current || isOnHoldRef.current || (!bargeInRef.current && isPlayingRef.current)) {
       setWaveform(Array(32).fill(4))
       animRef.current = requestAnimationFrame(animateWaveform)
       return
@@ -303,6 +322,11 @@ export default function App() {
           updateCallState(msg.state)
           break
 
+        case 'interrupted':
+          stopPlayback()
+          updateCallState(STATES.LISTENING)
+          break
+
         case 'transcript':
           setTranscript(t => {
             const last = t[t.length - 1]
@@ -311,6 +335,13 @@ export default function App() {
             }
             return [...t, { role: msg.role, text: msg.text, final: !!msg.final, streaming: !msg.final }]
           })
+          break
+
+        case 'tool_call':
+          setTranscript(t => [
+            ...t,
+            { role: 'tool', text: formatToolSummary(msg), final: true },
+          ])
           break
 
         case 'audio':
@@ -342,7 +373,7 @@ export default function App() {
     } catch {
       // ignore non-json
     }
-  }, [playAudioChunk, speakFallback, updateCallState])
+  }, [playAudioChunk, speakFallback, stopPlayback, updateCallState])
 
   // ── start call ──
   const startCall = useCallback(async () => {
@@ -361,13 +392,11 @@ export default function App() {
     pendingListeningRef.current = false
 
     try {
-      // 1. open microphone
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: { sampleRate: 16000, channelCount: 1, echoCancellation: true, noiseSuppression: true },
       })
       streamRef.current = stream
 
-      // 2. set up audio context + analyser for waveform
       const audioCtx = new AudioContext({ sampleRate: 16000 })
       audioCtxRef.current = audioCtx
       if (audioCtx.state === 'suspended') {
@@ -380,7 +409,6 @@ export default function App() {
       analyserRef.current = analyser
       animRef.current = requestAnimationFrame(animateWaveform)
 
-      // 3. set up AudioWorklet to capture PCM frames
       await audioCtx.audioWorklet.addModule('/audio-processor.js')
       const worklet = new AudioWorkletNode(audioCtx, 'pcm-capture', {
         processorOptions: { bufferSize: 4096 },
@@ -388,7 +416,6 @@ export default function App() {
       source.connect(worklet)
       workletRef.current = worklet
 
-      // 4. connect WebSocket
       const ws = new WebSocket(WS_URL)
       wsRef.current = ws
 
@@ -396,6 +423,7 @@ export default function App() {
         callActiveRef.current = true
         updateCallState(STATES.LISTENING)
         ws.send(JSON.stringify({ type: 'start' }))
+        ws.send(JSON.stringify({ type: 'config', barge_in: bargeInRef.current }))
       }
 
       ws.onmessage = handleMessage
@@ -413,16 +441,19 @@ export default function App() {
         }
       }
 
-      // 5. stream PCM audio to backend only when actively listening (prevents speaker echo loop)
       worklet.port.onmessage = (e) => {
+        const canStreamEchoSafe =
+          !isPlayingRef.current &&
+          callStateRef.current === STATES.LISTENING &&
+          Date.now() >= playbackCooldownRef.current
+        const canStreamWithBargeIn = bargeInRef.current && !isOnHoldRef.current
+
         if (
           ws.readyState === WebSocket.OPEN &&
           callActiveRef.current &&
           !isMutedRef.current &&
           !isOnHoldRef.current &&
-          !isPlayingRef.current &&
-          callStateRef.current === STATES.LISTENING &&
-          Date.now() >= playbackCooldownRef.current
+          (canStreamEchoSafe || canStreamWithBargeIn)
         ) {
           const float32 = e.data
           const int16 = new Int16Array(float32.length)
@@ -467,6 +498,24 @@ export default function App() {
     })
   }, [sendMessage, stopPlayback, updateCallState])
 
+  // ── barge-in mode toggle ──
+  const toggleBargeIn = useCallback(() => {
+    setBargeIn(prev => {
+      const next = !prev
+      bargeInRef.current = next
+      sendMessage({ type: 'config', barge_in: next })
+      return next
+    })
+  }, [sendMessage])
+
+  // ── manual interrupt ──
+  const handleInterrupt = useCallback(() => {
+    if (!callActiveRef.current || isOnHoldRef.current) return
+    stopPlayback()
+    sendMessage({ type: 'interrupt' })
+    updateCallState(STATES.LISTENING)
+  }, [sendMessage, stopPlayback, updateCallState])
+
   // ── dialpad press ──
   const handleDial = useCallback((key) => {
     if (!callActiveRef.current || isOnHoldRef.current) return
@@ -477,6 +526,7 @@ export default function App() {
   }, [playDtmfTone, sendMessage, stopPlayback])
 
   const isActive = callState !== STATES.IDLE
+  const canInterrupt = isActive && (callState === STATES.SPEAKING || callState === STATES.THINKING)
 
   return (
     <div className="app">
@@ -484,11 +534,20 @@ export default function App() {
       <header className="header">
         <div className="header-brand">
           <h1>voiflow</h1>
-          <span className="header-tag">voice ai</span>
+          <span className="header-tag">voice ai · v0.2</span>
         </div>
-        <span className="header-status">
-          {isActive ? `session active · ${formatTime(elapsed)}` : 'no active session'}
-        </span>
+        <div className="header-controls">
+          <button
+            className={`mode-pill ${bargeIn ? 'active' : ''}`}
+            onClick={toggleBargeIn}
+            title="Enable mid-speech interruption (best with headphones)"
+          >
+            barge-in: {bargeIn ? 'on' : 'off'}
+          </button>
+          <span className="header-status">
+            {isActive ? `session active · ${formatTime(elapsed)}` : 'no active session'}
+          </span>
+        </div>
       </header>
 
       {errorMsg && (
@@ -526,6 +585,11 @@ export default function App() {
               <span className={`call-state ${callState}`}>
                 {callState === STATES.HOLD ? 'on hold' : isMuted ? 'muted' : callState}
               </span>
+            )}
+            {canInterrupt && (
+              <button className="interrupt-btn" onClick={handleInterrupt}>
+                interrupt ai
+              </button>
             )}
           </div>
 
@@ -621,7 +685,7 @@ export default function App() {
                   {transcript.map((entry, i) => (
                     <div key={i} className="transcript-entry">
                       <span className={`transcript-role ${entry.role}`}>
-                        {entry.role === 'user' ? 'you' : 'ai'}
+                        {entry.role === 'user' ? 'you' : entry.role === 'tool' ? 'db' : 'ai'}
                       </span>
                       <span className={`transcript-text ${entry.streaming ? 'streaming' : ''}`}>
                         {entry.text}

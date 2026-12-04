@@ -1,5 +1,8 @@
 """IVR State Machine — tracks call state across menu levels
-and provides context to the LLM for structured navigation."""
+and injects dynamic subscriber account context from TelcoStore."""
+
+from typing import Optional
+from services.telco_store import TelcoStore
 
 IVR_TREE = {
     0: {
@@ -14,7 +17,7 @@ IVR_TREE = {
     },
     2: {
         "label": "recharge",
-        "prompt": "Recharge. Tell me the amount or plan you want, or press 0 to go back.",
+        "prompt": "Recharge. Tell me the pack you want, like 199, 299, 499, or 799, or press 0 to go back.",
         "keys": {"0": 0, "*": 0},
     },
     3: {
@@ -24,32 +27,53 @@ IVR_TREE = {
     },
     4: {
         "label": "balance inquiry",
-        "prompt": "Your current prepaid balance is 245 rupees and 50 paise, with 1.4 GB of high-speed data remaining today. Press star for Account Services, or 0 for Main Menu.",
+        "prompt": "Your current prepaid balance is 245.50 rupees, with 1.4 GB of high-speed data remaining today. Press star for Account Services, or 0 for Main Menu.",
         "keys": {"0": 0, "*": 1},
     },
     5: {
         "label": "plan details",
-        "prompt": "You are on the 299 Unlimited 5G plan with 1.5 GB daily data and unlimited voice calls, valid for 28 days. Press star for Account Services, or 0 for Main Menu.",
+        "prompt": "You are on the 299 Unlimited 5G plan with 1.5 GB daily data and unlimited voice calls. Press star for Account Services, or 0 for Main Menu.",
         "keys": {"0": 0, "*": 1},
     },
 }
 
 
 class IVRStateMachine:
-    """Manages IVR menu level and provides context for each call session."""
+    """Manages IVR menu level and provides live context for each call session."""
 
-    def __init__(self):
+    def __init__(self, store: Optional[TelcoStore] = None):
         self.level = 0
         self.history: list[int] = [0]
+        self.store = store
 
     @property
     def label(self) -> str:
         return IVR_TREE.get(self.level, IVR_TREE[0])["label"]
 
+    def _dynamic_prompt(self, level: int) -> str:
+        node = IVR_TREE.get(level, IVR_TREE[0])
+        if self.store is not None:
+            acc = self.store.get_account()
+            if acc:
+                if level == 4:
+                    return (
+                        f"Your current prepaid balance is {acc['balance_inr']:.2f} rupees, "
+                        f"with {acc['data_remaining_gb']} GB of high-speed data remaining today, "
+                        f"valid until {acc['validity_date']}. "
+                        "Press star for Account Services, or 0 for Main Menu."
+                    )
+                if level == 5:
+                    return (
+                        f"You are on the {acc['plan_name']} plan with {acc['data_remaining_gb']} GB "
+                        f"high-speed data remaining today, valid until {acc['validity_date']}. "
+                        "Press star for Account Services, or 0 for Main Menu."
+                    )
+        return node["prompt"]
+
     @property
     def context(self) -> str:
         node = IVR_TREE.get(self.level, IVR_TREE[0])
-        return f"IVR Level: {self.level} ({node['label']}). {node['prompt']}"
+        return f"IVR Level: {self.level} ({node['label']}). {self._dynamic_prompt(self.level)}"
 
     def handle_dtmf(self, key: str) -> dict:
         """Handle a DTMF keypress. Returns state update dict."""
@@ -64,11 +88,11 @@ class IVRStateMachine:
                 "changed": True,
                 "level": self.level,
                 "label": new_node["label"],
-                "prompt": new_node["prompt"],
+                "prompt": self._dynamic_prompt(self.level),
             }
 
         return {"changed": False, "level": self.level, "label": node["label"]}
 
-    def reset(self):
+    def reset(self) -> None:
         self.level = 0
         self.history = [0]
